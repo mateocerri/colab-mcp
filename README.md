@@ -71,3 +71,7 @@ git config core.hooksPath .githooks
   }
 ...
 ```
+
+# Reconnecting
+
+See [docs/RECONNECT.md](docs/RECONNECT.md). Do not call `open_colab_browser_connection` repeatedly; reconnect from the Colab command palette when the tab is still open.

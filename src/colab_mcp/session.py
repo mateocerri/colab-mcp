@@ -174,7 +174,13 @@ async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
 check_session_proxy_tool = Tool.from_function(
     fn=check_session_proxy_tool_fn,
     name=INJECTED_TOOL_NAME,
-    description="Opens a connection to a Google Colab browser session and unlocks notebook editing tools. Returns a boolean representing whether the connection attempt succeeded",
+    description=(
+        "Opens a NEW connection to a Google Colab browser session and unlocks notebook editing tools. "
+        "Call ONLY when no Colab notebook tool is available or a Colab call reports the UI is disconnected. "
+        "Do NOT call it to check status or before every action: if the Colab UI is already connected it does nothing. "
+        "To reconnect after a disconnect with the Colab tab still open, the user reconnects from the Colab command palette "
+        "instead of calling this tool. Returns a boolean representing whether the connection attempt succeeded."
+    ),
 )
 
 
