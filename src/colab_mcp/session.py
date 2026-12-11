@@ -35,6 +35,7 @@ UI_CONNECTION_TIMEOUT = 60.0  # secs
 FE_CONNECTED_KEY = "fe_connected"
 PROXY_TOKEN_KEY = "proxy_token"
 PROXY_PORT_KEY = "proxy_port"
+NOTEBOOK_KEY = "notebook"
 INJECTED_TOOL_NAME = "open_colab_browser_connection"
 
 
@@ -98,8 +99,9 @@ class ColabProxyClient:
 
 
 class ColabProxyMiddleware(Middleware):
-    def __init__(self, proxy_client: ColabProxyClient):
+    def __init__(self, proxy_client: ColabProxyClient, notebook: str | None = None):
         self.proxy_client = proxy_client
+        self.notebook = notebook
         self.last_message_connected = self.proxy_client.is_connected()
 
     async def on_message(self, context: MiddlewareContext, call_next):
@@ -112,6 +114,7 @@ class ColabProxyMiddleware(Middleware):
         )
         context.fastmcp_context.set_state(PROXY_TOKEN_KEY, self.proxy_client.wss.token)
         context.fastmcp_context.set_state(PROXY_PORT_KEY, self.proxy_client.wss.port)
+        context.fastmcp_context.set_state(NOTEBOOK_KEY, self.notebook)
 
         result = await call_next(context)
 
@@ -163,10 +166,11 @@ async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
     fe_connected = ctx.get_state(FE_CONNECTED_KEY)
     token = ctx.get_state(PROXY_TOKEN_KEY)
     port = ctx.get_state(PROXY_PORT_KEY)
+    notebook = ctx.get_state(NOTEBOOK_KEY)
     if fe_connected:
         return True
     webbrowser.open_new(
-        f"{COLAB}{SCRATCH_PATH}#mcpProxyToken={token}&mcpProxyPort={port}"
+        f"{notebook_url(notebook)}#mcpProxyToken={token}&mcpProxyPort={port}"
     )
     return False
 
@@ -184,13 +188,28 @@ check_session_proxy_tool = Tool.from_function(
 )
 
 
+def notebook_url(notebook: str | None) -> str:
+    """Return the Colab URL to open.
+
+    None -> new scratch notebook. A full URL is used as-is. A bare Drive file ID
+    becomes https://colab.research.google.com/drive/<id>.
+    """
+    if not notebook:
+        return f"{COLAB}{SCRATCH_PATH}"
+    if notebook.startswith("http://") or notebook.startswith("https://"):
+        return notebook
+    return f"{COLAB}/drive/{notebook}"
+
+
 class ColabSessionProxy:
-    def __init__(self):
+    def __init__(self, notebook: str | None = None):
         self._exit_stack = AsyncExitStack()
         self.proxy_server: FastMCPProxy | None = None
         # list order matters, see: https://gofastmcp.com/servers/middleware#multiple-middleware
         self.middleware: list[Middleware] = []
         self.wss: ColabWebSocketServer | None = None
+        self.proxy_client: ColabProxyClient | None = None
+        self.notebook = notebook
 
     async def start_proxy_server(self):
         self.wss = await self._exit_stack.enter_async_context(ColabWebSocketServer())
@@ -202,7 +221,8 @@ class ColabSessionProxy:
             instructions="Connects to a user's Google Colab session in a browser and allows for interactions with their Google Colab notebook",
         )
         # ColabProxyMiddleware must be first because it sets the fe_connected state
-        self.middleware.append(ColabProxyMiddleware(proxy_client))
+        self.proxy_client = proxy_client
+        self.middleware.append(ColabProxyMiddleware(proxy_client, self.notebook))
         self.middleware.append(
             ToolInjectionMiddleware(tools=[check_session_proxy_tool])
         )
