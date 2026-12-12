@@ -151,7 +151,7 @@ class TestCheckSessionProxyToolFn:
         ctx.get_state.side_effect = (
             lambda k: True if k == session.FE_CONNECTED_KEY else None
         )
-        assert await session.check_session_proxy_tool_fn(ctx) is True
+        assert await session.check_session_proxy_tool_fn(False, ctx) is True
 
     @pytest.mark.asyncio
     async def test_disconnected(self, mock_webbrowser):
@@ -167,7 +167,7 @@ class TestCheckSessionProxyToolFn:
             return None
 
         ctx.get_state.side_effect = get_state
-        assert await session.check_session_proxy_tool_fn(ctx) is False
+        assert await session.check_session_proxy_tool_fn(False, ctx) is False
         mock_webbrowser.assert_called_once()
         args, _ = mock_webbrowser.call_args
         assert "mcpProxyToken=test-token" in args[0]
@@ -264,3 +264,26 @@ class TestColabSessionProxy:
         proxy._exit_stack = AsyncMock()
         await proxy.cleanup()
         proxy._exit_stack.aclose.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_disconnected_after_connection_refuses(self, mock_webbrowser):
+        ctx = Mock()
+        ctx.get_state.side_effect = lambda k: {
+            session.FE_CONNECTED_KEY: False,
+            session.EVER_CONNECTED_KEY: True,
+        }.get(k)
+        result = await session.check_session_proxy_tool_fn(False, ctx)
+        assert result == session.RECONNECT_MESSAGE
+        mock_webbrowser.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_force_new_opens_after_connection(self, mock_webbrowser):
+        ctx = Mock()
+        ctx.get_state.side_effect = lambda k: {
+            session.FE_CONNECTED_KEY: False,
+            session.EVER_CONNECTED_KEY: True,
+            session.PROXY_TOKEN_KEY: "t",
+            session.PROXY_PORT_KEY: 1,
+        }.get(k)
+        assert await session.check_session_proxy_tool_fn(True, ctx) is False
+        mock_webbrowser.assert_called_once()

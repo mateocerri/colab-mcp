@@ -35,6 +35,7 @@ FE_CONNECTED_KEY = "fe_connected"
 PROXY_TOKEN_KEY = "proxy_token"
 PROXY_PORT_KEY = "proxy_port"
 NOTEBOOK_KEY = "notebook"
+EVER_CONNECTED_KEY = "ever_connected"
 INJECTED_TOOL_NAME = "open_colab_browser_connection"
 
 
@@ -102,6 +103,7 @@ class ColabProxyMiddleware(Middleware):
         self.proxy_client = proxy_client
         self.notebook = notebook
         self.last_message_connected = self.proxy_client.is_connected()
+        self.ever_connected = self.last_message_connected
 
     async def on_message(self, context: MiddlewareContext, call_next):
         """
@@ -114,12 +116,15 @@ class ColabProxyMiddleware(Middleware):
         context.fastmcp_context.set_state(PROXY_TOKEN_KEY, self.proxy_client.wss.token)
         context.fastmcp_context.set_state(PROXY_PORT_KEY, self.proxy_client.wss.port)
         context.fastmcp_context.set_state(NOTEBOOK_KEY, self.notebook)
+        self.ever_connected = self.ever_connected or self.proxy_client.is_connected()
+        context.fastmcp_context.set_state(EVER_CONNECTED_KEY, self.ever_connected)
 
         result = await call_next(context)
 
         connected = self.proxy_client.is_connected()
         connection_state_changed = connected != self.last_message_connected
         self.last_message_connected = connected
+        self.ever_connected = self.ever_connected or connected
         if connection_state_changed:
             await context.fastmcp_context.send_tool_list_changed()
 
@@ -161,13 +166,25 @@ class ColabProxyMiddleware(Middleware):
             )
 
 
-async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
+RECONNECT_MESSAGE = (
+    "The Colab UI was connected earlier in this session and is not connected now. "
+    "Do not open a new notebook. Ask the user to reconnect from the Colab command palette "
+    "(the colab-mcp reconnect entry) in the notebook tab that is already open, then continue. "
+    "Only if the user explicitly asks for a new notebook, call this tool again with force_new=true."
+)
+
+
+async def check_session_proxy_tool_fn(
+    force_new: bool = False, ctx: Context = CurrentContext()
+) -> bool | str:
     fe_connected = ctx.get_state(FE_CONNECTED_KEY)
     token = ctx.get_state(PROXY_TOKEN_KEY)
     port = ctx.get_state(PROXY_PORT_KEY)
     notebook = ctx.get_state(NOTEBOOK_KEY)
     if fe_connected:
         return True
+    if ctx.get_state(EVER_CONNECTED_KEY) and not force_new:
+        return RECONNECT_MESSAGE
     import webbrowser  # only needed when opening a new connection
 
     webbrowser.open_new(
@@ -184,7 +201,9 @@ check_session_proxy_tool = Tool.from_function(
         "Call ONLY when no Colab notebook tool is available or a Colab call reports the UI is disconnected. "
         "Do NOT call it to check status or before every action: if the Colab UI is already connected it does nothing. "
         "To reconnect after a disconnect with the Colab tab still open, the user reconnects from the Colab command palette "
-        "instead of calling this tool. Returns a boolean representing whether the connection attempt succeeded."
+        "instead of calling this tool: after a disconnect this tool refuses and returns instructions unless force_new=true, "
+        "which you may set only when the user explicitly asks for a new notebook. "
+        "Returns a boolean representing whether the connection attempt succeeded."
     ),
 )
 
@@ -219,7 +238,7 @@ class ColabSessionProxy:
         )
         self.proxy_server = FastMCPProxy(
             client_factory=proxy_client.client_factory,
-            instructions="Connects to a user's Google Colab session in a browser and allows for interactions with their Google Colab notebook",
+            instructions="Connects to a user's Google Colab session in a browser and allows for interactions with their Google Colab notebook. If the connection drops, ask the user to reconnect from the Colab command palette; open a new notebook (open_colab_browser_connection with force_new=true) only if the user insists.",
         )
         # ColabProxyMiddleware must be first because it sets the fe_connected state
         self.proxy_client = proxy_client

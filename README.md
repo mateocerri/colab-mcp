@@ -2,6 +2,24 @@
 
 An MCP server for bridging your local agent to a Colab session in the browser.
 
+# About this fork
+
+This is an unofficial fork of [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp).
+It is not affiliated with or endorsed by Google. The only difference from upstream is that agents can
+move files between the local machine and the Colab runtime:
+
+- `upload_file(local_path, remote_path)` and `download_file(remote_path, local_path)`. Any file size:
+  data goes through chunked base64 notebook cells, and the sha256 is checked before the final file is
+  written. No extra software is needed; an optional `cloudflared` tunnel is still available for
+  uploads (`COLAB_MCP_UPLOAD_MODE`). Transfers use one temporary cell and delete it afterwards,
+  also on failure. Details and settings: [docs/TRANSFER.md](docs/TRANSFER.md).
+- `--notebook` / `-n`: open an existing notebook (full URL or Drive file ID) instead of a new scratch one.
+- The websocket message limit is raised to 16 MiB so large cell outputs fit.
+
+Upstream does not expose a file transfer tool, so a dataset or a trained weights file has to go through
+the browser's file panel by hand. Upstream's policy is not to accept external contributions
+(see "Contributing" below), so these changes live here.
+
 # Supported Clients
 This MCP server requires client support for `notifications/tools/list_changed` and for the client to be running locally on your device. 
 
