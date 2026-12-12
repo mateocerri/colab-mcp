@@ -22,8 +22,6 @@ import sys
 from fastmcp import FastMCP
 from fastmcp.utilities import logging as fastmcp_logger
 
-import os
-
 from colab_mcp import transfer
 from colab_mcp.session import ColabSessionProxy
 
@@ -32,10 +30,12 @@ mcp = FastMCP(name="ColabMCP")
 
 # Set by main_async when the proxy is enabled.
 _session: ColabSessionProxy | None = None
+# Serializes transfers: they share the temporary cell index.
+_transfer_lock: asyncio.Lock | None = None
 
 
-async def _run_in_runtime(code: str) -> str:
-    """Run code in the connected Colab runtime via the frontend's run tool."""
+async def _runner() -> transfer.CellRunner:
+    """Build a runner over the connected Colab frontend's tools."""
     if _session is None or _session.proxy_client is None:
         raise RuntimeError("Colab proxy is not enabled")
     if not _session.proxy_client.is_connected():
@@ -43,69 +43,39 @@ async def _run_in_runtime(code: str) -> str:
             "Colab UI is not connected. Reconnect from the Colab command palette "
             "(see docs/RECONNECT.md) before transferring files."
         )
-    client = _session.proxy_client.proxy_mcp_client
-    tools = await client.list_tools()
-    name = transfer.find_run_tool([t.name for t in tools])
-    if name is None:
-        raise RuntimeError(
-            "No run-code tool found in the Colab frontend. Set COLAB_MCP_RUN_TOOL "
-            "to its name. Available: " + ", ".join(t.name for t in tools)
-        )
-    tool = next(t for t in tools if t.name == name)
-    props = (tool.inputSchema or {}).get("properties", {})
-    arg = next((k for k, v in props.items() if v.get("type") == "string"), "code")
-    result = await client.call_tool(name, {arg: code})
-    return "\n".join(
-        getattr(c, "text", "") for c in (getattr(result, "content", None) or [])
-    )
+    return await transfer.runner_from_client(_session.proxy_client.proxy_mcp_client)
+
+
+def _lock() -> asyncio.Lock:
+    global _transfer_lock
+    if _transfer_lock is None:
+        _transfer_lock = asyncio.Lock()
+    return _transfer_lock
 
 
 @mcp.tool
 async def upload_file(local_path: str, remote_path: str) -> str:
     """Copy a local file into the connected Colab runtime at remote_path.
 
-    Small files (<= 1 MB) go through base64 notebook cells. Larger files are
-    served from a temporary localhost HTTP server behind a cloudflared tunnel,
-    and the runtime downloads them. The staged file is only reachable while
-    the call runs.
+    Default: base64 through a temporary notebook cell, in chunks (any size), with a
+    sha256 check in the runtime. The cell is deleted afterwards. If cloudflared is
+    on PATH, files over 1 MB are instead served from a temporary localhost HTTP
+    server behind a quick tunnel and pulled by the runtime
+    (COLAB_MCP_UPLOAD_MODE=auto|base64|tunnel).
     """
-    local_path = os.path.abspath(local_path)
-    size = os.path.getsize(local_path)
-    if size <= transfer.BASE64_MAX_BYTES:
-        with open(local_path, "rb") as f:
-            chunks = transfer.chunk_b64(f.read())
-        for cell in transfer.build_upload_cells(remote_path, chunks):
-            await _run_in_runtime(cell)
-        return f"uploaded {size} bytes via base64 to {remote_path}"
-
-    server = transfer.StagingServer(local_path)
-    port = server.start()
-    try:
-        url = server.open_tunnel(port)
-        digest = transfer.sha256_file(local_path)
-        out = await _run_in_runtime(transfer.build_http_pull_cell(url, remote_path, digest))
-        if "MISMATCH" in out or "sha256 ok" not in out:
-            raise RuntimeError(f"runtime pull failed: {out.strip()}")
-        return f"uploaded {size} bytes via tunnel to {remote_path} (sha256 verified)"
-    finally:
-        server.close()
+    async with _lock():
+        return await transfer.upload(await _runner(), local_path, remote_path)
 
 
 @mcp.tool
 async def download_file(remote_path: str, local_path: str) -> str:
     """Copy a file from the connected Colab runtime to local_path.
 
-    Uses base64 output, so the file must be at most 1 MB.
+    Reads the file in base64 chunks through a temporary notebook cell (deleted
+    afterwards) and verifies its sha256 before writing local_path.
     """
-    out = await _run_in_runtime(transfer.build_download_cell(remote_path))
-    data = transfer.parse_download_output(out)
-    if len(data) > transfer.BASE64_MAX_BYTES:
-        raise RuntimeError("file exceeds the 1 MB download limit")
-    local_path = os.path.abspath(local_path)
-    os.makedirs(os.path.dirname(local_path), exist_ok=True)
-    with open(local_path, "wb") as f:
-        f.write(data)
-    return f"downloaded {len(data)} bytes to {local_path}"
+    async with _lock():
+        return await transfer.download(await _runner(), remote_path, local_path)
 
 
 def init_logger(logdir):
@@ -165,7 +135,9 @@ async def main_async():
             mcp.add_middleware(middleware)
 
     try:
-        await mcp.run_async()
+        # The banner renders with rich and may query PyPI for updates before the
+        # stdio loop starts; it is not visible to MCP clients anyway.
+        await mcp.run_async(show_banner=False)
 
     finally:
         if args.enable_proxy:

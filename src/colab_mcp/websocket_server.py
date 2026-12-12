@@ -31,6 +31,7 @@ from websockets.typing import Subprotocol
 COLAB = "https://colab.research.google.com"
 COLAB_ALT_DOMAIN = "https://colab.google.com"
 SCRATCH_PATH = "/notebooks/empty.ipynb"
+WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
 
 class ColabWebSocketServer:
@@ -148,6 +149,9 @@ class ColabWebSocketServer:
             subprotocols=[Subprotocol("mcp")],
             origins=self.allowed_origins,
             process_request=self._validate_authorization,
+            # Tool results carry file chunks (see transfer.py); the library default
+            # of 1 MiB per incoming message is too tight for large cell outputs.
+            max_size=WS_MAX_MESSAGE_BYTES,
         )
         self.port = self._server.sockets[0].getsockname()[1]
         logging.info(f"Starting WebSocket server on ws://{self.host}:{self.port}")

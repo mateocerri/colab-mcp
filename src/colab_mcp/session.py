@@ -26,7 +26,6 @@ from fastmcp.server.proxy import FastMCPProxy
 from fastmcp.tools.tool import Tool, ToolResult
 from mcp.client.session import ClientSession
 from mcp.types import TextContent
-import webbrowser
 
 from colab_mcp.websocket_server import ColabWebSocketServer, COLAB, SCRATCH_PATH
 
@@ -169,6 +168,8 @@ async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
     notebook = ctx.get_state(NOTEBOOK_KEY)
     if fe_connected:
         return True
+    import webbrowser  # only needed when opening a new connection
+
     webbrowser.open_new(
         f"{notebook_url(notebook)}#mcpProxyToken={token}&mcpProxyPort={port}"
     )
