@@ -8,11 +8,13 @@ This is an unofficial fork of [googlecolab/colab-mcp](https://github.com/googlec
 It is not affiliated with or endorsed by Google. The only difference from upstream is that agents can
 move files between the local machine and the Colab runtime:
 
-- `upload_file(local_path, remote_path)` and `download_file(remote_path, local_path)`. Any file size:
-  data goes through chunked base64 notebook cells, and the sha256 is checked before the final file is
-  written. No extra software is needed; an optional `cloudflared` tunnel is still available for
-  uploads (`COLAB_MCP_UPLOAD_MODE`). Transfers use one temporary cell and delete it afterwards,
-  also on failure. Details and settings: [docs/TRANSFER.md](docs/TRANSFER.md).
+- `upload_file(local_path, remote_path)` and `download_file(remote_path, local_path)`. Any file size,
+  sha256 checked before the final file is written. With Tailscale installed, files over 1 MB go
+  through Tailscale Funnel; without it (or if it fails) they go as compressed base64 chunks through a
+  temporary notebook cell. Details and settings: [docs/TRANSFER.md](docs/TRANSFER.md).
+- `open_colab_browser_connection(runtime="cpu"|"gpu"|"tpu")`: opens a notebook that requests that
+  runtime type (Colab's sample notebooks; override with `COLAB_MCP_NOTEBOOK_GPU` etc.). Colab grants
+  it subject to quota.
 - `--notebook` / `-n`: open an existing notebook (full URL or Drive file ID) instead of a new scratch one.
 - The websocket message limit is raised to 16 MiB so large cell outputs fit.
 

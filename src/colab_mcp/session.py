@@ -16,6 +16,8 @@ import asyncio
 from collections.abc import AsyncIterator
 import contextlib
 from contextlib import AsyncExitStack
+import os
+from typing import Literal
 from fastmcp import FastMCP, Client
 from fastmcp.client.transports import ClientTransport
 from fastmcp.dependencies import CurrentContext
@@ -37,6 +39,15 @@ PROXY_PORT_KEY = "proxy_port"
 NOTEBOOK_KEY = "notebook"
 EVER_CONNECTED_KEY = "ever_connected"
 INJECTED_TOOL_NAME = "open_colab_browser_connection"
+# Colab picks the runtime type from the opened notebook's metadata, and these are
+# Colab's own sample notebooks for each accelerator. COLAB_MCP_NOTEBOOK_<TYPE>
+# replaces one with your own notebook (URL or Drive file ID), e.g. to get a
+# specific GPU model.
+RUNTIME_NOTEBOOKS = {
+    "cpu": SCRATCH_PATH,
+    "gpu": "/notebooks/gpu.ipynb",
+    "tpu": "/notebooks/tpu.ipynb",
+}
 
 
 class ColabTransport(ClientTransport):
@@ -136,6 +147,10 @@ class ColabProxyMiddleware(Middleware):
             return result
         if self.proxy_client.is_connected():
             return result
+        # A text result explains why nothing was opened: do not wait, do not hide it.
+        content = result.structured_content
+        if isinstance(content, dict) and isinstance(content.get("result"), str):
+            return result
         # if the tool call was for open_colab_browser_connection and there is no existing connection, try to await full connection
         await context.fastmcp_context.report_progress(
             progress=1, total=3, message="The user is not connected to the Colab UI"
@@ -175,21 +190,27 @@ RECONNECT_MESSAGE = (
 
 
 async def check_session_proxy_tool_fn(
-    force_new: bool = False, ctx: Context = CurrentContext()
+    force_new: bool = False,
+    ctx: Context = CurrentContext(),
+    runtime: Literal["cpu", "gpu", "tpu"] | None = None,
 ) -> bool | str:
     fe_connected = ctx.get_state(FE_CONNECTED_KEY)
     token = ctx.get_state(PROXY_TOKEN_KEY)
     port = ctx.get_state(PROXY_PORT_KEY)
     notebook = ctx.get_state(NOTEBOOK_KEY)
     if fe_connected:
+        if runtime:
+            return (
+                "Already connected, so the runtime type was not changed. Ask the user to "
+                "change it in Colab (Runtime > Change runtime type) and reconnect."
+            )
         return True
     if ctx.get_state(EVER_CONNECTED_KEY) and not force_new:
         return RECONNECT_MESSAGE
     import webbrowser  # only needed when opening a new connection
 
-    webbrowser.open_new(
-        f"{notebook_url(notebook)}#mcpProxyToken={token}&mcpProxyPort={port}"
-    )
+    url = runtime_url(runtime) if runtime else notebook_url(notebook)
+    webbrowser.open_new(f"{url}#mcpProxyToken={token}&mcpProxyPort={port}")
     return False
 
 
@@ -203,7 +224,10 @@ check_session_proxy_tool = Tool.from_function(
         "To reconnect after a disconnect with the Colab tab still open, the user reconnects from the Colab command palette "
         "instead of calling this tool: after a disconnect this tool refuses and returns instructions unless force_new=true, "
         "which you may set only when the user explicitly asks for a new notebook. "
-        "Returns a boolean representing whether the connection attempt succeeded."
+        "runtime (cpu, gpu or tpu) picks the runtime type by opening a notebook that requests it, "
+        "instead of the default notebook; Colab grants it only if quota allows, so check with code. "
+        "It has no effect on a notebook that is already connected. "
+        "Returns a boolean representing whether the connection attempt succeeded, or text explaining why nothing was done."
     ),
 )
 
@@ -219,6 +243,12 @@ def notebook_url(notebook: str | None) -> str:
     if notebook.startswith("http://") or notebook.startswith("https://"):
         return notebook
     return f"{COLAB}/drive/{notebook}"
+
+
+def runtime_url(runtime: str) -> str:
+    """Return the Colab URL that requests the given runtime type."""
+    override = os.environ.get(f"COLAB_MCP_NOTEBOOK_{runtime.upper()}")
+    return notebook_url(override or f"{COLAB}{RUNTIME_NOTEBOOKS[runtime]}")
 
 
 class ColabSessionProxy:

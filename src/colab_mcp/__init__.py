@@ -57,11 +57,10 @@ def _lock() -> asyncio.Lock:
 async def upload_file(local_path: str, remote_path: str) -> str:
     """Copy a local file into the connected Colab runtime at remote_path.
 
-    Default: base64 through a temporary notebook cell, in chunks (any size), with a
-    sha256 check in the runtime. The cell is deleted afterwards. If cloudflared is
-    on PATH, files over 1 MB are instead served from a temporary localhost HTTP
-    server behind a quick tunnel and pulled by the runtime
-    (COLAB_MCP_UPLOAD_MODE=auto|base64|tunnel).
+    Files over 1 MB go through Tailscale Funnel when Tailscale is installed and
+    connected (fast); otherwise, or if Funnel fails, as compressed base64 chunks
+    through a temporary notebook cell that is deleted afterwards. The sha256 is
+    checked before remote_path is written.
     """
     async with _lock():
         return await transfer.upload(await _runner(), local_path, remote_path)
@@ -71,8 +70,8 @@ async def upload_file(local_path: str, remote_path: str) -> str:
 async def download_file(remote_path: str, local_path: str) -> str:
     """Copy a file from the connected Colab runtime to local_path.
 
-    Reads the file in base64 chunks through a temporary notebook cell (deleted
-    afterwards) and verifies its sha256 before writing local_path.
+    Same paths as upload_file: Tailscale Funnel for files over 1 MB, otherwise
+    compressed base64 chunks. Verifies the sha256 before writing local_path.
     """
     async with _lock():
         return await transfer.download(await _runner(), remote_path, local_path)

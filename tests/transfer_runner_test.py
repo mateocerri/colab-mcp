@@ -21,6 +21,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import traceback
 from types import SimpleNamespace
 
@@ -108,7 +109,11 @@ class FakeColab:
                 print(traceback.format_exc())
         text = out.getvalue()
         if self.corrupt_reads and "b64encode" in source and "seek" in source:
-            text = text.replace("QUFB", "QUFC", 1)  # flips one decoded byte
+            begin = text.index("BEGIN") + len("BEGIN")
+            end = text.index("COLABMCP", begin)
+            n = len(transfer._decode_chunk(text[begin:end]))
+            wrong = "r:" + transfer.base64.b64encode(b"B" * n).decode()
+            text = text[:begin] + wrong + text[end:]
         return text
 
     def _wrap(self, outputs):
@@ -195,10 +200,13 @@ def _clean_env(monkeypatch):
         transfer.UPLOAD_CHUNK_ENV,
         transfer.DOWNLOAD_CHUNK_ENV,
         transfer.UPLOAD_MODE_ENV,
+        transfer.TRANSFER_MODE_ENV,
         transfer.CELL_INDEX_ENV,
         transfer.OUTPUT_POLLS_ENV,
     ):
         monkeypatch.delenv(var, raising=False)
+    # Never open a real tunnel from tests.
+    monkeypatch.setenv(transfer.TRANSFER_MODE_ENV, "base64")
     monkeypatch.setattr(transfer, "OUTPUT_POLL_INTERVAL", 0)
 
 
@@ -428,17 +436,18 @@ async def test_no_run_tool_errors():
         )
 
 
-def test_choose_upload_mode(monkeypatch):
-    monkeypatch.setattr(transfer.shutil, "which", lambda _: None)
-    assert transfer.choose_upload_mode(10_000_000) == "base64"
-    monkeypatch.setattr(transfer.shutil, "which", lambda _: "cloudflared")
-    assert transfer.choose_upload_mode(10_000_000) == "tunnel"
-    assert transfer.choose_upload_mode(10) == "base64"
+def test_choose_mode(monkeypatch):
+    monkeypatch.delenv(transfer.TRANSFER_MODE_ENV)
+    monkeypatch.setattr(transfer, "find_tailscale", lambda: None)
+    assert transfer.choose_mode(10_000_000) == "base64"
+    monkeypatch.setattr(transfer, "find_tailscale", lambda: "tailscale")
+    assert transfer.choose_mode(10_000_000) == "tunnel"
+    assert transfer.choose_mode(10) == "base64"
     monkeypatch.setenv(transfer.UPLOAD_MODE_ENV, "base64")
-    assert transfer.choose_upload_mode(10_000_000) == "base64"
+    assert transfer.choose_mode(10_000_000) == "base64"
     monkeypatch.setenv(transfer.UPLOAD_MODE_ENV, "bogus")
     with pytest.raises(ValueError):
-        transfer.choose_upload_mode(1)
+        transfer.choose_mode(1)
 
 
 def test_chunk_env_validation(monkeypatch):
@@ -464,3 +473,190 @@ def test_extract_cell_id_variants():
     )
     assert transfer.extract_cell_id(_text("Created cell. cellId: q9")) == "q9"
     assert transfer.extract_cell_id(_text("nothing")) is None
+
+
+def _local_tunnel(monkeypatch):
+    """Replace Funnel with the bare localhost server."""
+    monkeypatch.setenv(transfer.TRANSFER_MODE_ENV, "tunnel")
+    monkeypatch.setattr(
+        transfer.StagingServer,
+        "open_tunnel",
+        lambda self, port: f"http://127.0.0.1:{port}{self.url_path}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_tunnel_both_directions(tmp_path, monkeypatch):
+    _local_tunnel(monkeypatch)
+    monkeypatch.setattr(transfer, "TUNNEL_PART_BYTES", 1000)
+    fake = FakeColab()
+    src = tmp_path / "s"
+    src.write_bytes(os.urandom(2500))
+    remote, back = tmp_path / "remote" / "d", tmp_path / "back"
+    assert "via tunnel" in await transfer.upload(
+        await _runner(fake), str(src), str(remote)
+    )
+    assert "via tunnel" in await transfer.download(
+        await _runner(fake), str(remote), str(back)
+    )
+    assert back.read_bytes() == src.read_bytes()
+    assert fake.temp_cells == []
+
+
+@pytest.mark.asyncio
+async def test_auto_falls_back_to_base64_when_tunnel_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv(transfer.TRANSFER_MODE_ENV, "auto")
+    monkeypatch.setattr(transfer, "find_tailscale", lambda: "tailscale")
+    monkeypatch.setattr(transfer, "BASE64_MAX_BYTES", 10)
+
+    def boom(self, port):
+        raise RuntimeError("no tunnel")
+
+    monkeypatch.setattr(transfer.StagingServer, "open_tunnel", boom)
+    src = tmp_path / "s"
+    src.write_bytes(os.urandom(100))
+    remote, back = tmp_path / "d", tmp_path / "back"
+    fake = FakeColab()
+    up = await transfer.upload(await _runner(fake), str(src), str(remote))
+    down = await transfer.download(await _runner(fake), str(remote), str(back))
+    assert "no tunnel" in up and "no tunnel" in down
+    assert back.read_bytes() == src.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_oversized_chunk_is_retried_smaller(tmp_path, monkeypatch):
+    monkeypatch.setattr(transfer, "MIN_CHUNK_BYTES", 100)
+
+    class Limited(FakeColab):
+        async def call_tool(self, name, args):
+            if len(args.get("code", args.get("content", ""))) > 1500:
+                raise RuntimeError("cell too large")
+            return await super().call_tool(name, args)
+
+        def _exec(self, source):
+            out = super()._exec(source)
+            return "Error: output too large" if len(out) > 1500 else out
+
+    fake = Limited()
+    src = tmp_path / "s"
+    src.write_bytes(os.urandom(5000))
+    remote, back = tmp_path / "d", tmp_path / "back"
+    await transfer.upload(await _runner(fake), str(src), str(remote))
+    await transfer.download(await _runner(fake), str(remote), str(back))
+    assert back.read_bytes() == src.read_bytes()
+    assert fake.temp_cells == []
+
+
+@pytest.mark.asyncio
+async def test_compressible_data_sends_less(tmp_path):
+    fake = FakeColab()
+    src = tmp_path / "s"
+    src.write_bytes(b"abcd" * 100_000)
+    remote, back = tmp_path / "d", tmp_path / "back"
+    await transfer.upload(await _runner(fake), str(src), str(remote))
+    await transfer.download(await _runner(fake), str(remote), str(back))
+    assert back.read_bytes() == src.read_bytes()
+    sent = [a.get("code", a.get("content", "")) for _, a in fake.calls]
+    assert max(map(len, sent)) < 20_000
+
+
+def test_receiving_server_rejects_bad_requests(tmp_path):
+    import urllib.error
+    import urllib.request
+
+    server = transfer.StagingServer(str(tmp_path / "p"), receive_size=4)
+    base = f"http://127.0.0.1:{server.start()}"
+    try:
+        for url, data, method in [
+            (base + "/wrong?offset=0", b"ab", "PUT"),
+            (base + server.url_path + "?offset=3", b"ab", "PUT"),
+            (base + server.url_path, None, "GET"),
+        ]:
+            with pytest.raises(urllib.error.HTTPError):
+                urllib.request.urlopen(
+                    urllib.request.Request(url, data=data, method=method)
+                )
+        assert (tmp_path / "p").read_bytes() == b""
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_tunnel_handles_awkward_file_names(tmp_path, monkeypatch):
+    _local_tunnel(monkeypatch)
+    src = tmp_path / "a\u00f1o #1.bin"
+    src.write_bytes(os.urandom(100))
+    remote, back = tmp_path / "r m.bin", tmp_path / "b\u00e4ck #2.bin"
+    fake = FakeColab()
+    up = await transfer.upload(await _runner(fake), str(src), str(remote))
+    down = await transfer.download(await _runner(fake), str(remote), str(back))
+    assert "via tunnel" in up and "via tunnel" in down
+    assert back.read_bytes() == src.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_long_cell_is_polled_past_the_poll_count(tmp_path):
+    class Slow(FakeColab):
+        reads = 0
+
+        async def call_tool(self, name, args):
+            res = await super().call_tool(name, args)
+            if name == "get_cells":
+                self.reads += 1
+                if self.reads < 20:
+                    return _text("[]")
+            return res
+
+    runner = await _runner(Slow(run_returns_output=False))
+    m = transfer.Markers()
+    async with runner.session() as run:
+        assert await run(m.print_stmt("1"), m, wait=30) == "1"
+
+
+def _fake_tailscale(monkeypatch, funnel_output, state="Running"):
+    """Make tailscale a Python one-liner that prints funnel_output."""
+    real_popen = transfer.subprocess.Popen
+    commands = []
+
+    def popen(cmd, **kwargs):
+        commands.append(cmd)
+        code = f"import time; print({funnel_output!r}, flush=True); time.sleep(30)"
+        return real_popen([sys.executable, "-c", code], **kwargs)
+
+    status = json.dumps({"BackendState": state, "Self": {"DNSName": "pc.x.ts.net."}})
+    monkeypatch.setattr(transfer, "find_tailscale", lambda: "tailscale")
+    monkeypatch.setattr(
+        transfer.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout=status),
+    )
+    monkeypatch.setattr(transfer.subprocess, "Popen", popen)
+    return commands
+
+
+def test_funnel_url_and_cleanup(tmp_path, monkeypatch):
+    commands = _fake_tailscale(
+        monkeypatch, "Available on the internet:\nPress Ctrl+C to exit."
+    )
+    server = transfer.StagingServer(str(tmp_path / "f"))
+    url = server.open_tunnel(1234)
+    assert url == f"https://pc.x.ts.net:8443{server.url_path}"
+    assert commands == [
+        ["tailscale", "funnel", "--https=8443", "http://127.0.0.1:1234"]
+    ]
+    server.close()
+    assert server._tunnel.poll() is not None
+
+
+@pytest.mark.parametrize(
+    "output,state,message",
+    [
+        ("To enable, visit: https://login.tailscale.com/f/funnel", "Running", "enable"),
+        ("", "NeedsLogin", "tailscale up"),
+    ],
+)
+def test_funnel_setup_errors(tmp_path, monkeypatch, output, state, message):
+    _fake_tailscale(monkeypatch, output, state)
+    server = transfer.StagingServer(str(tmp_path / "f"))
+    with pytest.raises(RuntimeError, match=message):
+        server.open_tunnel(1234)

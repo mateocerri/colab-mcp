@@ -14,10 +14,10 @@
 
 """File transfer helpers: move files between the local machine and a Colab runtime.
 
-Two paths:
-- base64 through notebook cells, in chunks (any size, no network setup needed)
-- HTTP staging on localhost, exposed through a tunnel, pulled by the runtime
-  (optional, needs cloudflared)
+Two paths, for both directions:
+- HTTP server on localhost published with Tailscale Funnel: the runtime pulls
+  (upload) or pushes (download) the file. Fast; needs a signed-in Tailscale.
+- base64 through notebook cells, in compressed chunks (no network setup needed)
 
 Runtime code is executed by calling the Colab frontend's own tools through the proxy.
 Those tools are discovered at runtime (see CellRunner.from_tools) because their names
@@ -39,6 +39,8 @@ import secrets
 import shutil
 import subprocess
 import threading
+import time
+import zlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -48,15 +50,23 @@ BASE64_MAX_BYTES = 1_000_000
 # Base64 characters per chunk for chunk_b64 (legacy helper).
 B64_CHUNK_CHARS = 60_000
 
-# Raw bytes moved per notebook cell. The cell/output/websocket size limits of the
-# Colab frontend are not documented; 192 KiB raw is ~256K base64 characters, well
-# below the 1 MiB default websocket frame limit even if the output is echoed twice.
-DEFAULT_CHUNK_BYTES = 192 * 1024
+# Raw bytes moved per notebook cell. Every cell costs several round trips to the
+# browser, so bigger is faster. The frontend's size limits are not documented: a
+# chunk that fails is retried at half the size, down to MIN_CHUNK_BYTES.
+DEFAULT_CHUNK_BYTES = 1024 * 1024
+MIN_CHUNK_BYTES = 64 * 1024
+# Downloads are pushed in parts, which bounds the memory used in the runtime.
+TUNNEL_PART_BYTES = 50 * 1024 * 1024
+# Funnel only listens on 443, 8443 or 10000. 8443 is the less likely to be in use.
+FUNNEL_PORT_ENV = "COLAB_MCP_FUNNEL_PORT"
+DEFAULT_FUNNEL_PORT = 8443
 UPLOAD_CHUNK_ENV = "COLAB_MCP_UPLOAD_CHUNK_BYTES"
 DOWNLOAD_CHUNK_ENV = "COLAB_MCP_DOWNLOAD_CHUNK_BYTES"
-# auto (default): tunnel if cloudflared is on PATH and the file is > BASE64_MAX_BYTES,
-# base64 otherwise. base64: always cells. tunnel: always cloudflared.
+# Applies to uploads and downloads. auto (default): Funnel if Tailscale is installed
+# and the file is > BASE64_MAX_BYTES, falling back to base64 if it fails.
+# base64: always cells. funnel: always Funnel, no fallback.
 UPLOAD_MODE_ENV = "COLAB_MCP_UPLOAD_MODE"
+TRANSFER_MODE_ENV = "COLAB_MCP_TRANSFER_MODE"
 # Where temporary transfer cells are inserted. 0 is always a valid index.
 CELL_INDEX_ENV = "COLAB_MCP_CELL_INDEX"
 # How many times to re-read a cell's outputs via get_cells when run_code_cell
@@ -128,21 +138,62 @@ def build_download_cell(remote_path: str) -> str:
     )
 
 
+# A new quick tunnel hostname can take a few seconds to resolve.
+_RETRY_DEF = (
+    "def _retry(_fn, _n=12):\n"
+    "    for _i in range(_n):\n"
+    "        try:\n"
+    "            return _fn()\n"
+    "        except OSError:\n"
+    "            if _i == _n - 1:\n"
+    "                raise\n"
+    "            _t.sleep(min(2 ** _i, 5))\n"
+)
+
+
 def build_http_pull_cell(
     url: str, remote_path: str, sha256: str, markers: "Markers | None" = None
 ) -> str:
-    """Return code that downloads url to remote_path and verifies sha256."""
+    """Return code that downloads url and moves it to remote_path if sha256 matches."""
     code = (
-        "import hashlib, os, urllib.request\n"
-        f"_p = {remote_path!r}\n"
+        "import hashlib, os, time as _t, urllib.request\n"
+        + _RETRY_DEF
+        + f"_p = {remote_path!r}\n"
+        "_tmp = _p + '.colabmcp-part'\n"
         "os.makedirs(os.path.dirname(os.path.abspath(_p)), exist_ok=True)\n"
-        f"urllib.request.urlretrieve({url!r}, _p)\n"
-        "_h = hashlib.sha256(open(_p, 'rb').read()).hexdigest()\n"
+        f"_retry(lambda: urllib.request.urlretrieve({url!r}, _tmp))\n"
+        "_h = hashlib.sha256()\n"
+        "with open(_tmp, 'rb') as _f:\n"
+        "    for _blk in iter(lambda: _f.read(1 << 20), b''):\n"
+        "        _h.update(_blk)\n"
+        "_h = _h.hexdigest()\n"
+        f"if _h == {sha256!r}:\n"
+        "    os.replace(_tmp, _p)\n"
+        "else:\n"
+        "    os.remove(_tmp)\n"
         f"print('sha256 ok' if _h == {sha256!r} else 'sha256 MISMATCH ' + _h)\n"
     )
     if markers is not None:
         code += markers.print_stmt("_h")
     return code
+
+
+def build_http_push_cell(
+    url: str, remote_path: str, size: int, markers: "Markers"
+) -> str:
+    """Return code that PUTs remote_path to url in parts of TUNNEL_PART_BYTES."""
+    return (
+        "import time as _t, urllib.request as _u\n"
+        + _RETRY_DEF
+        + f"with open({remote_path!r}, 'rb') as _f:\n"
+        f"    for _off in range(0, {size}, {TUNNEL_PART_BYTES}):\n"
+        f"        _f.seek(_off)\n"
+        f"        _d = _f.read({TUNNEL_PART_BYTES})\n"
+        f"        _q = _u.Request({url!r} + '?offset=%d' % _off, data=_d, method='PUT',\n"
+        "                        headers={'Content-Type': 'application/octet-stream'})\n"
+        "        _retry(lambda: _u.urlopen(_q, timeout=600).read())\n"
+        + markers.print_stmt(str(size))
+    )
 
 
 def parse_download_output(text: str) -> bytes:
@@ -532,7 +583,8 @@ class CellRunner:
         """
         state: dict[str, str | None] = {"cell": None}
 
-        async def run(code: str, markers: Markers) -> str:
+        async def run(code: str, markers: Markers, wait: float = 0) -> str:
+            # wait: seconds to keep polling a cell that is still running.
             if self.mode == "direct":
                 t = self.run_tool
                 arg = _code_prop(t) or next(
@@ -559,17 +611,20 @@ class CellRunner:
             # A traceback in the run output means the cell failed: do not poll.
             failed = "Traceback" in run_text or "Error" in run_text
             polls, text = 0, run_text
+            deadline = time.monotonic() + wait
             while (
                 payload is None
                 and not failed
                 and self.get_cells_tool is not None
-                and polls < self.output_polls
+                and (polls < self.output_polls or time.monotonic() < deadline)
             ):
                 if polls:
                     await asyncio.sleep(OUTPUT_POLL_INTERVAL)
                 polls += 1
                 text = await self._read_outputs()
                 payload = extract_marked(text, markers)
+                # Cell sources never contain this word, so it is a real failure.
+                failed = "Traceback" in text
             if payload is None:
                 raise RuntimeError(_no_result(run_text.strip() or text))
             return payload
@@ -598,17 +653,71 @@ async def runner_from_client(client: Any) -> CellRunner:
 # --- transfers ---------------------------------------------------------------
 
 
+def _tunnel_wait(size: int) -> float:
+    """How long a tunnel cell may run: a minute plus the time at 200 KB/s."""
+    return 60 + size / 200_000
+
+
+def find_tailscale() -> str | None:
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    # The server's PATH may predate the installation.
+    for path in (
+        r"C:\Program Files\Tailscale\tailscale.exe",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _tailscale_host(exe: str) -> str:
+    """Return this machine's public ts.net name."""
+    res = subprocess.run(
+        [exe, "status", "--json"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    try:
+        status = json.loads(res.stdout)
+    except ValueError:
+        status = {}
+    host = (status.get("Self") or {}).get("DNSName", "").rstrip(".")
+    if status.get("BackendState") != "Running" or not host:
+        raise RuntimeError("Tailscale is not connected: run `tailscale up` once")
+    return host
+
+
+def _pack(data: bytes) -> tuple[bool, bytes]:
+    """Deflate data when that saves at least 10%."""
+    packed = zlib.compress(data, 1)
+    if len(packed) < len(data) * 0.9:
+        return True, packed
+    return False, data
+
+
 def build_upload_chunk_cell(
-    part_path: str, b64: str, first: bool, markers: Markers
+    part_path: str, block: bytes, offset: int, markers: Markers
 ) -> str:
-    mode = "wb" if first else "ab"
+    """Write block at offset. Truncates there first, so a retry is safe."""
+    compressed, data = _pack(block)
+    b64 = base64.b64encode(data).decode("ascii")
+    expr = f"_b.b64decode({b64!r})"
+    if compressed:
+        expr = f"_z.decompress({expr})"
+    mode = "r+b" if offset else "wb"
     return (
-        "import base64 as _b, os as _o\n"
+        "import base64 as _b, os as _o, zlib as _z\n"
         f"_p = {part_path!r}\n"
         "_o.makedirs(_o.path.dirname(_o.path.abspath(_p)), exist_ok=True)\n"
         f"with open(_p, {mode!r}) as _f:\n"
-        f"    _f.write(_b.b64decode({b64!r}))\n"
-        + markers.print_stmt("_o.path.getsize(_p)")
+        f"    _f.seek({offset})\n"
+        "    _f.truncate()\n"
+        f"    _f.write({expr})\n" + markers.print_stmt("_o.path.getsize(_p)")
     )
 
 
@@ -647,17 +756,23 @@ def build_stat_cell(remote_path: str, markers: Markers) -> str:
 def build_read_chunk_cell(
     remote_path: str, offset: int, length: int, markers: Markers
 ) -> str:
+    """Print "z:<b64 of deflated slice>" or "r:<b64 of raw slice>"."""
     return (
-        "import base64 as _b\n"
+        "import base64 as _b, zlib as _z\n"
         f"with open({remote_path!r}, 'rb') as _f:\n"
         f"    _f.seek({offset})\n"
-        f"    _r = _b.b64encode(_f.read({length})).decode('ascii')\n"
+        f"    _d = _f.read({length})\n"
+        "_c = _z.compress(_d, 1)\n"
+        "_t = 'z:' if len(_c) < len(_d) * 0.9 else 'r:'\n"
+        "_r = _t + _b.b64encode(_c if _t == 'z:' else _d).decode('ascii')\n"
         + markers.print_stmt("_r")
     )
 
 
-def _clean_b64(payload: str) -> bytes:
-    return base64.b64decode(re.sub(r"\s+", "", payload), validate=True)
+def _decode_chunk(payload: str) -> bytes:
+    kind, _, body = re.sub(r"\s+", "", payload).partition(":")
+    data = base64.b64decode(body, validate=True)
+    return zlib.decompress(data) if kind == "z" else data
 
 
 async def upload_base64(
@@ -669,23 +784,34 @@ async def upload_base64(
     """Upload in chunks through notebook cells, then verify sha256 in the runtime."""
     chunk_bytes = chunk_bytes or upload_chunk_bytes()
     size = os.path.getsize(local_path)
-    digest = sha256_file(local_path)
+    digest = await asyncio.to_thread(sha256_file, local_path)
     part = remote_path + ".colabmcp-part"
-    sent = 0
+    sent = chunks = 0
     async with runner.session() as run:
         with open(local_path, "rb") as f:
-            first = True
-            while first or sent < size:
+            while not chunks or sent < size:
+                f.seek(sent)
                 block = f.read(chunk_bytes)
-                b64 = base64.b64encode(block).decode("ascii")
+                if not block and sent < size:
+                    raise RuntimeError(f"{local_path} shrank during the upload")
                 m = Markers()
-                written = await run(build_upload_chunk_cell(part, b64, first, m), m)
-                sent += len(block)
-                if int(written.strip()) != sent:
-                    raise RuntimeError(
-                        f"runtime has {written.strip()} bytes after chunk, expected {sent}"
+                try:
+                    written = await run(
+                        build_upload_chunk_cell(part, block, sent, m), m
                     )
-                first = False
+                    if int(written.strip()) != sent + len(block):
+                        raise RuntimeError(
+                            f"runtime has {written.strip()} bytes after chunk, "
+                            f"expected {sent + len(block)}"
+                        )
+                except Exception as exc:
+                    if len(block) <= MIN_CHUNK_BYTES:
+                        raise
+                    chunk_bytes = max(MIN_CHUNK_BYTES, len(block) // 2)
+                    logger.warning("chunk failed, retrying smaller: %s", exc)
+                    continue
+                sent += len(block)
+                chunks += 1
         m = Markers()
         remote_hash = (
             await run(build_upload_finish_cell(part, remote_path, digest, m), m)
@@ -694,51 +820,80 @@ async def upload_base64(
         raise RuntimeError(
             f"sha256 mismatch after upload: local {digest}, runtime {remote_hash}"
         )
-    chunks = max(1, -(-size // chunk_bytes))
     return f"uploaded {size} bytes via base64 in {chunks} chunk(s) to {remote_path} (sha256 verified)"
+
+
+@contextlib.asynccontextmanager
+async def _tunnel(server: "StagingServer"):
+    """Start the server and a tunnel to it without blocking the event loop."""
+    try:
+        port = server.start()
+        yield await asyncio.to_thread(server.open_tunnel, port)
+    finally:
+        await asyncio.to_thread(server.close)
 
 
 async def upload_tunnel(runner: CellRunner, local_path: str, remote_path: str) -> str:
     size = os.path.getsize(local_path)
-    server = StagingServer(local_path)
-    port = server.start()
-    try:
-        url = server.open_tunnel(port)
-        digest = sha256_file(local_path)
+    digest = await asyncio.to_thread(sha256_file, local_path)
+    async with _tunnel(StagingServer(local_path)) as url:
         m = Markers()
         async with runner.session() as run:
             remote_hash = (
-                await run(build_http_pull_cell(url, remote_path, digest, m), m)
+                await run(
+                    build_http_pull_cell(url, remote_path, digest, m),
+                    m,
+                    wait=_tunnel_wait(size),
+                )
             ).strip()
-        if remote_hash != digest:
-            raise RuntimeError(
-                f"runtime pull failed: sha256 {remote_hash}, expected {digest}"
-            )
-        return f"uploaded {size} bytes via tunnel to {remote_path} (sha256 verified)"
-    finally:
-        server.close()
+    if remote_hash != digest:
+        raise RuntimeError(
+            f"runtime pull failed: sha256 {remote_hash}, expected {digest}"
+        )
+    return f"uploaded {size} bytes via tunnel to {remote_path} (sha256 verified)"
 
 
-def choose_upload_mode(size: int) -> str:
-    mode = (os.environ.get(UPLOAD_MODE_ENV) or "auto").lower()
+def transfer_mode() -> str:
+    name = TRANSFER_MODE_ENV
+    if not os.environ.get(name) and os.environ.get(UPLOAD_MODE_ENV):
+        name = UPLOAD_MODE_ENV  # older name, kept working
+    mode = (os.environ.get(name) or "auto").lower()
+    if mode == "funnel":
+        mode = "tunnel"
     if mode not in ("auto", "base64", "tunnel"):
-        raise ValueError(
-            f"{UPLOAD_MODE_ENV} must be auto, base64 or tunnel, got {mode!r}"
-        )
-    if mode == "auto":
-        return (
-            "tunnel"
-            if size > BASE64_MAX_BYTES and shutil.which("cloudflared")
-            else "base64"
-        )
+        raise ValueError(f"{name} must be auto, base64 or funnel, got {mode!r}")
     return mode
+
+
+def choose_mode(size: int) -> str:
+    mode = transfer_mode()
+    if mode == "auto":
+        return "tunnel" if size > BASE64_MAX_BYTES and find_tailscale() else "base64"
+    return mode
+
+
+def _fallback_note(size: int, reason: str | None) -> str:
+    if reason:
+        return f". Tunnel failed, used base64: {reason}"
+    if size > BASE64_MAX_BYTES and transfer_mode() == "auto" and not find_tailscale():
+        return ". Install Tailscale on this machine for much faster transfers"
+    return ""
 
 
 async def upload(runner: CellRunner, local_path: str, remote_path: str) -> str:
     local_path = os.path.abspath(local_path)
-    if choose_upload_mode(os.path.getsize(local_path)) == "tunnel":
-        return await upload_tunnel(runner, local_path, remote_path)
-    return await upload_base64(runner, local_path, remote_path)
+    size = os.path.getsize(local_path)
+    reason = None
+    if choose_mode(size) == "tunnel":
+        try:
+            return await upload_tunnel(runner, local_path, remote_path)
+        except Exception as exc:
+            if transfer_mode() == "tunnel":
+                raise
+            reason = str(exc)[-300:]
+            logger.warning("tunnel upload failed: %s", reason)
+    result = await upload_base64(runner, local_path, remote_path)
+    return result + _fallback_note(size, reason)
 
 
 async def download(
@@ -747,12 +902,12 @@ async def download(
     local_path: str,
     chunk_bytes: int | None = None,
 ) -> str:
-    """Download in chunks through cell outputs, verify sha256, then move into place."""
+    """Download through the tunnel or cell outputs, verify sha256, move into place."""
     chunk_bytes = chunk_bytes or download_chunk_bytes()
     local_path = os.path.abspath(local_path)
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
     part = local_path + ".colabmcp-part"
-    h = hashlib.sha256()
+    reason = None
     try:
         async with runner.session() as run:
             m = Markers()
@@ -760,31 +915,60 @@ async def download(
                 (await run(build_stat_cell(remote_path, m), m)).strip().split(":")
             )
             size = int(size_s)
-            got = 0
+            if size and choose_mode(size) == "tunnel":
+                try:
+                    async with _tunnel(StagingServer(part, receive_size=size)) as url:
+                        m = Markers()
+                        await run(
+                            build_http_push_cell(url, remote_path, size, m),
+                            m,
+                            wait=_tunnel_wait(size),
+                        )
+                    if await asyncio.to_thread(sha256_file, part) != expected:
+                        raise RuntimeError("sha256 mismatch after tunnel download")
+                    os.replace(part, local_path)
+                    return f"downloaded {size} bytes via tunnel to {local_path} (sha256 verified)"
+                except Exception as exc:
+                    if transfer_mode() == "tunnel":
+                        raise
+                    reason = str(exc)[-300:]
+                    logger.warning("tunnel download failed: %s", reason)
+            h = hashlib.sha256()
+            got = chunks = 0
             with open(part, "wb") as f:
                 while got < size:
                     m = Markers()
                     n = min(chunk_bytes, size - got)
-                    data = _clean_b64(
-                        await run(build_read_chunk_cell(remote_path, got, n, m), m)
-                    )
-                    if len(data) != n:
-                        raise RuntimeError(
-                            f"chunk at {got}: got {len(data)} bytes, expected {n}"
+                    try:
+                        data = _decode_chunk(
+                            await run(build_read_chunk_cell(remote_path, got, n, m), m)
                         )
+                        if len(data) != n:
+                            raise RuntimeError(
+                                f"chunk at {got}: got {len(data)} bytes, expected {n}"
+                            )
+                    except Exception as exc:
+                        if n <= MIN_CHUNK_BYTES:
+                            raise
+                        chunk_bytes = max(MIN_CHUNK_BYTES, n // 2)
+                        logger.warning("chunk failed, retrying smaller: %s", exc)
+                        continue
                     f.write(data)
                     h.update(data)
                     got += n
+                    chunks += 1
         if h.hexdigest() != expected:
             raise RuntimeError(
                 f"sha256 mismatch after download: runtime {expected}, local {h.hexdigest()}"
             )
         os.replace(part, local_path)
     finally:
-        with contextlib.suppress(FileNotFoundError):
+        with contextlib.suppress(OSError):
             os.remove(part)
-    chunks = max(1, -(-size // chunk_bytes))
-    return f"downloaded {size} bytes in {chunks} chunk(s) to {local_path} (sha256 verified)"
+    return (
+        f"downloaded {size} bytes in {chunks} chunk(s) to {local_path} (sha256 verified)"
+        + _fallback_note(size, reason)
+    )
 
 
 @dataclass
@@ -794,20 +978,25 @@ class StagedFile:
 
 
 class StagingServer:
-    """Serves one staged file on 127.0.0.1 under a random token path.
+    """Serves (or receives) one file on 127.0.0.1 under a random token path.
 
-    Optionally opens a quick tunnel with cloudflared so the runtime can reach it.
+    With receive_size set, the file is written from PUT requests (?offset=N)
+    that stay within that size, and is not readable. Otherwise it is served to GET.
+
+    Optionally publishes it with Tailscale Funnel so the runtime can reach it.
     """
 
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, receive_size: int | None = None):
+        self.receive_size = receive_size
         self.file_path = os.path.abspath(file_path)
         self.token = secrets.token_urlsafe(16)
-        self.name = os.path.basename(self.file_path)
-        self.url_path = f"/{self.token}/{self.name}"
+        # A fixed name: the real one may not be valid in a URL.
+        self.url_path = f"/{self.token}/file"
         self._httpd = None
         self._thread: threading.Thread | None = None
         self._tunnel: subprocess.Popen | None = None
         self.public_url: str | None = None
+        self._closed = False
 
     def start(self) -> int:
         # Imported here: only needed for the optional tunnel path.
@@ -817,9 +1006,40 @@ class StagingServer:
         staged = self
         served_path = self.url_path
 
+        receiving = self.receive_size is not None
+        if receiving:
+            open(self.file_path, "wb").close()
+
         class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 60  # an idle connection must not block close()
+
+            def do_PUT(self):  # noqa: N802
+                path, _, query = self.path.partition("?offset=")
+                length = self.headers.get("Content-Length", "")
+                if (
+                    not receiving
+                    or path != served_path
+                    or not (query.isdigit() and length.isdigit())
+                    or int(query) + int(length) > staged.receive_size
+                ):
+                    self.send_error(404)
+                    return
+                left = int(length)
+                with open(staged.file_path, "r+b") as f:
+                    f.seek(int(query))
+                    while left:
+                        block = self.rfile.read(min(left, 1 << 20))
+                        if not block:
+                            self.send_error(400)
+                            return
+                        f.write(block)
+                        left -= len(block)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_GET(self):  # noqa: N802
-                if self.path != served_path:
+                if receiving or self.path != served_path:
                     self.send_error(404)
                     return
                 self.send_response(200)
@@ -840,35 +1060,65 @@ class StagingServer:
         return self._httpd.server_address[1]
 
     def open_tunnel(self, port: int, timeout: float = 30.0) -> str:
-        exe = shutil.which("cloudflared")
+        """Publish the local server with Tailscale Funnel and return the file URL.
+
+        Funnel runs in the foreground, so its configuration goes away with the
+        process.
+        """
+        exe = find_tailscale()
         if not exe:
-            raise RuntimeError(
-                "cloudflared not found on PATH; install it or use base64 mode"
-            )
+            raise RuntimeError("tailscale not found; install it or use base64 mode")
+        host = _tailscale_host(exe)
+        https_port = _env_int(FUNNEL_PORT_ENV, DEFAULT_FUNNEL_PORT)
         self._tunnel = subprocess.Popen(
-            [exe, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+            [exe, "funnel", f"--https={https_port}", f"http://127.0.0.1:{port}"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-        import time
+        if self._closed:  # close() ran while tailscale was starting
+            self._stop_tunnel()
+        done = threading.Event()
+        stdout = self._tunnel.stdout
+        assert stdout is not None
+        seen: list[str] = []
 
-        deadline = time.monotonic() + timeout
-        assert self._tunnel.stdout is not None
-        while time.monotonic() < deadline:
-            line = self._tunnel.stdout.readline()
-            if not line:
-                break
-            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-            if m:
-                self.public_url = m.group(0) + self.url_path
-                return self.public_url
+        # Reads in a thread so the timeout holds even if tailscale goes silent,
+        # and keeps draining so the process never blocks on a full pipe.
+        def drain():
+            for line in stdout:
+                if done.is_set():
+                    continue
+                seen.append(line.strip())
+                if "Press Ctrl+C" in line:
+                    self.public_url = f"https://{host}:{https_port}{self.url_path}"
+                    done.set()
+                # Funnel not enabled: it prints a link and waits for approval.
+                elif "login.tailscale.com" in line:
+                    done.set()
+            done.set()
+
+        threading.Thread(target=drain, daemon=True).start()
+        done.wait(timeout)
+        if self.public_url:
+            return self.public_url
         self.close()
-        raise RuntimeError("cloudflared did not report a public URL")
+        output = " ".join(x for x in seen if x)[-250:]
+        raise RuntimeError(f"tailscale funnel did not start: {output}")
 
-    def close(self) -> None:
+    def _stop_tunnel(self) -> None:
         if self._tunnel and self._tunnel.poll() is None:
             self._tunnel.terminate()
+            try:
+                self._tunnel.wait(5)
+            except subprocess.TimeoutExpired:
+                self._tunnel.kill()
+
+    def close(self) -> None:
+        self._closed = True
+        self._stop_tunnel()
         if self._httpd:
             self._httpd.shutdown()
             self._httpd.server_close()

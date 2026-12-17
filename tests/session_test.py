@@ -287,3 +287,25 @@ class TestColabSessionProxy:
         }.get(k)
         assert await session.check_session_proxy_tool_fn(True, ctx) is False
         mock_webbrowser.assert_called_once()
+
+
+def test_runtime_url(monkeypatch):
+    monkeypatch.delenv("COLAB_MCP_NOTEBOOK_GPU", raising=False)
+    assert session.runtime_url("gpu").endswith("/notebooks/gpu.ipynb")
+    assert session.runtime_url("tpu").endswith("/notebooks/tpu.ipynb")
+    monkeypatch.setenv("COLAB_MCP_NOTEBOOK_GPU", "abc123")
+    assert session.runtime_url("gpu") == f"{session.COLAB}/drive/abc123"
+
+
+@pytest.mark.asyncio
+async def test_refusal_text_is_not_replaced_by_false():
+    proxy_client = Mock()
+    proxy_client.is_connected.return_value = False
+    proxy_client.await_proxy_connection = AsyncMock()
+    middleware = session.ColabProxyMiddleware(proxy_client)
+    context = Mock()
+    context.message.name = session.INJECTED_TOOL_NAME
+    refusal = Mock(structured_content={"result": session.RECONNECT_MESSAGE})
+    result = await middleware.on_call_tool(context, AsyncMock(return_value=refusal))
+    assert result is refusal
+    proxy_client.await_proxy_connection.assert_not_awaited()
